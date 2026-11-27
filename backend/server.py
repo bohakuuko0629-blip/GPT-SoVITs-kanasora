@@ -197,9 +197,15 @@ def scan_models() -> dict[str, Any]:
             seen_paths.add(sp)
             weights[var]["gpt"].append({"name": p.name, "path": sp, "source": "kuroneko_trained", "sizeMB": round(p.stat().st_size / 1048576, 1)})
 
-    # Check ASR availability (MLX Whisper Large v3 or local FunASR)
+    # Check ASR availability (mlx_whisper / faster_whisper / local FunASR)
+    import importlib.util
     asr_dir = GSV_ROOT / "tools/asr/models/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch"
-    asr_ready = (_find_local_mlx_whisper_model() is not None) or asr_dir.is_dir()
+    asr_ready = (
+        (_find_local_mlx_whisper_model() is not None)
+        or (importlib.util.find_spec("mlx_whisper") is not None)
+        or (importlib.util.find_spec("faster_whisper") is not None)
+        or asr_dir.is_dir()
+    )
     return {
         "gsvRoot": str(GSV_ROOT),
         "variants": variants_info,
@@ -659,14 +665,20 @@ def _normalize_whisper_lang(code: str | None) -> str:
 
 
 def run_asr_draft(req: dict[str, Any]) -> dict[str, Any]:
-    """Run local Apple Silicon MLX Whisper Large v3 for high-accuracy multilingual (zh/ja/en/ko) ASR."""
+    """Run local multilingual (zh/ja/en/ko) ASR via MLX Whisper (Apple Silicon) or faster-whisper."""
+    import importlib.util
     samples = req.get("samples", [])
     if not samples:
         raise ValueError("没有可供识别的音频样本。")
 
-    mlx_model = _find_local_mlx_whisper_model()
-    if mlx_model is not None:
+    # Priority 1: Apple Silicon MLX Whisper (uses local cache if present, else auto-downloads once)
+    if importlib.util.find_spec("mlx_whisper") is not None:
+        mlx_model = _find_local_mlx_whisper_model()
+        repo_or_path = str(mlx_model) if mlx_model is not None else "mlx-community/whisper-large-v3-turbo"
+        prev_offline = os.environ.get("HF_HUB_OFFLINE")
         try:
+            if mlx_model is None and prev_offline:
+                os.environ.pop("HF_HUB_OFFLINE", None)
             import mlx_whisper
             transcripts: dict[str, str] = {}
             languages: dict[str, str] = {}
@@ -676,7 +688,7 @@ def run_asr_draft(req: dict[str, Any]) -> dict[str, Any]:
                     continue
                 res = mlx_whisper.transcribe(
                     str(p),
-                    path_or_hf_repo=str(mlx_model),
+                    path_or_hf_repo=repo_or_path,
                     condition_on_previous_text=False,
                     temperature=0.0,
                 )
@@ -690,11 +702,47 @@ def run_asr_draft(req: dict[str, Any]) -> dict[str, Any]:
                 "transcripts": transcripts,
                 "languages": languages,
                 "count": len(transcripts),
-                "engine": f"Whisper Large v3 (Apple M5 MLX)",
+                "engine": "Whisper Large v3 (Apple Silicon MLX)",
             }
         except Exception as exc:
             print(f"[MLX-Whisper] fallback due to error: {exc}", flush=True)
             traceback.print_exc()
+        finally:
+            if prev_offline is not None:
+                os.environ["HF_HUB_OFFLINE"] = prev_offline
+
+    # Priority 2: faster-whisper (works on Intel Mac / CPU)
+    if importlib.util.find_spec("faster_whisper") is not None:
+        prev_offline = os.environ.get("HF_HUB_OFFLINE")
+        try:
+            if prev_offline:
+                os.environ.pop("HF_HUB_OFFLINE", None)
+            from faster_whisper import WhisperModel
+            model = WhisperModel("large-v3-turbo", device="cpu", compute_type="int8")
+            transcripts = {}
+            languages = {}
+            for s in samples:
+                p = Path(s["path"])
+                if not p.is_file():
+                    continue
+                segs, info = model.transcribe(str(p), beam_size=5, condition_on_previous_text=False)
+                txt = " ".join(seg.text.strip() for seg in segs).replace("|", " ").strip()
+                lang = _normalize_whisper_lang(getattr(info, "language", None))
+                if txt:
+                    transcripts[s["id"]] = txt
+                languages[s["id"]] = lang
+            return {
+                "transcripts": transcripts,
+                "languages": languages,
+                "count": len(transcripts),
+                "engine": "Whisper Large v3 Turbo (faster-whisper)",
+            }
+        except Exception as exc:
+            print(f"[faster-whisper] fallback due to error: {exc}", flush=True)
+            traceback.print_exc()
+        finally:
+            if prev_offline is not None:
+                os.environ["HF_HUB_OFFLINE"] = prev_offline
 
     # Fallback to local FunASR (Chinese) if MLX Whisper is unavailable
     asr_dir = GSV_ROOT / "tools/asr/models/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch"
