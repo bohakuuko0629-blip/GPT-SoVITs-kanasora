@@ -1,0 +1,35 @@
+# macOS system files
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+
+# User private data, characters, audio recordings, outputs, logs
+data/
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.ogg
+
+# Build artifacts & release packages
+build/
+dist/
+*.app/
+*.dmg
+*.icns
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Model weights (downloaded by users via setup.sh)
+*.ckpt
+*.pth
+*.safetensors
+*.bin
+*.npz
